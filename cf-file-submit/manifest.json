@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "CF File Submit",
+  "version": "1.0.0",
+  "description": "Submit a local solution file to Codeforces problem pages with one click.",
+  "permissions": ["activeTab", "storage", "scripting"],
+  "host_permissions": ["https://codeforces.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "CF File Submit",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://codeforces.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
