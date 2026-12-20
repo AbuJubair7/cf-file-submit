@@ -1,6 +1,7 @@
 const DB_NAME = "cf-file-submit";
 const STORE_NAME = "kv";
 const FILE_HANDLE_KEY = "fileHandle";
+const PENDING_AUTO_SUBMIT_KEY = "pendingAutoSubmit";
 
 const LANGUAGE_HINTS = {
   cpp23: ["GNU G++23", "G++23"],
@@ -35,9 +36,11 @@ const languageSelect = document.getElementById("languageSelect");
 const submitBtn = document.getElementById("submitBtn");
 const statusEl = document.getElementById("status");
 
-let currentTab = null;
+let currentTabId = null;
 let currentProblem = null;
 let currentHandle = null;
+let pendingAutoSubmit = null;
+let currentPermission = "prompt";
 
 function setStatus(text, kind = "") {
   statusEl.textContent = text;
@@ -151,12 +154,23 @@ function resolveLanguageHints(storedLanguage, fileName) {
   return LANGUAGE_HINTS[langKey] || LANGUAGE_HINTS.cpp23;
 }
 
+function updateSubmitButtonLabel() {
+  if (pendingAutoSubmit && currentHandle && currentPermission === "prompt") {
+    submitBtn.textContent = "⬆ Allow & Submit";
+  } else {
+    submitBtn.textContent = "⬆ Submit";
+  }
+}
+
 async function refreshFileUi() {
   if (!currentHandle) {
+    currentPermission = "prompt";
     fileInfoEl.textContent = "No file selected";
     fileInfoEl.classList.add("muted");
     permNoteEl.classList.add("hidden");
+    permNoteEl.classList.remove("error");
     grantAccessBtn.classList.add("hidden");
+    updateSubmitButtonLabel();
     return;
   }
 
@@ -169,24 +183,64 @@ async function refreshFileUi() {
   } catch (err) {
     console.error("Permission check failed:", err);
   }
+  currentPermission = permission;
 
   if (permission === "granted") {
     permNoteEl.classList.add("hidden");
+    permNoteEl.classList.remove("error");
+    grantAccessBtn.classList.add("hidden");
+  } else if (permission === "denied") {
+    permNoteEl.textContent =
+      "File access is denied by Chrome. Re-select the file below (or reset file access in chrome://extensions).";
+    permNoteEl.classList.remove("hidden");
+    permNoteEl.classList.add("error");
     grantAccessBtn.classList.add("hidden");
   } else {
+    permNoteEl.textContent = pendingAutoSubmit
+      ? "Read permission expired. Click “Allow & Submit” once (choose “Allow on every visit” if Chrome asks)."
+      : "Read permission expired. Click “Allow access” (choose “Allow on every visit” if Chrome asks).";
     permNoteEl.classList.remove("hidden");
+    permNoteEl.classList.remove("error");
     grantAccessBtn.classList.remove("hidden");
+    grantAccessBtn.textContent = pendingAutoSubmit ? "Allow & Submit" : "Allow access";
+  }
+
+  updateSubmitButtonLabel();
+}
+
+async function loadPendingAutoSubmit() {
+  try {
+    const data = await chrome.storage.local.get(PENDING_AUTO_SUBMIT_KEY);
+    const pending = data[PENDING_AUTO_SUBMIT_KEY] || null;
+    if (!pending) {
+      return null;
+    }
+    if (!pending.expiresAt || Date.now() > pending.expiresAt) {
+      await chrome.storage.local.remove(PENDING_AUTO_SUBMIT_KEY);
+      return null;
+    }
+    return pending;
+  } catch (err) {
+    console.error("Could not load pendingAutoSubmit:", err);
+    return null;
   }
 }
 
 async function loadInitialState() {
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    currentTab = tab || null;
-    currentProblem = parseProblemUrl(currentTab?.url);
-  } catch (err) {
-    console.error("Could not query active tab:", err);
-    currentProblem = null;
+  pendingAutoSubmit = await loadPendingAutoSubmit();
+
+  if (pendingAutoSubmit?.problem && pendingAutoSubmit?.tabId !== null) {
+    currentProblem = pendingAutoSubmit.problem;
+    currentTabId = pendingAutoSubmit.tabId;
+  } else {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      currentTabId = tab?.id ?? null;
+      currentProblem = parseProblemUrl(tab?.url);
+    } catch (err) {
+      console.error("Could not query active tab:", err);
+      currentProblem = null;
+    }
   }
 
   if (currentProblem) {
@@ -215,6 +269,127 @@ async function loadInitialState() {
   }
 
   await refreshFileUi();
+}
+
+async function ensureReadPermission() {
+  // Always check queryPermission first; only call requestPermission when state is "prompt".
+  let permission = await currentHandle.queryPermission({ mode: "read" });
+  if (permission === "granted") {
+    currentPermission = "granted";
+    return "granted";
+  }
+  if (permission === "denied") {
+    currentPermission = "denied";
+    return "denied";
+  }
+
+  permission = await currentHandle.requestPermission({ mode: "read" });
+  currentPermission = permission;
+  return permission;
+}
+
+async function submitWithCurrentHandle() {
+  if (!currentProblem || currentTabId === null) {
+    setStatus("Open a Codeforces problem page first.", "error");
+    return;
+  }
+
+  if (!currentHandle) {
+    setStatus("Select a solution file first.", "error");
+    return;
+  }
+
+  if (submitBtn.disabled) {
+    return;
+  }
+
+  submitBtn.disabled = true;
+  grantAccessBtn.disabled = true;
+  setStatus("Checking permission…");
+
+  try {
+    let permission = "prompt";
+    try {
+      permission = await ensureReadPermission();
+    } catch (err) {
+      console.error("Permission error:", err);
+      await refreshFileUi();
+      setStatus("Could not grant access. Try re-selecting the file.", "error");
+      submitBtn.disabled = false;
+      grantAccessBtn.disabled = false;
+      return;
+    }
+
+    if (permission === "denied") {
+      await refreshFileUi();
+      setStatus("File access denied. Re-select the file or check chrome://extensions.", "error");
+      submitBtn.disabled = false;
+      grantAccessBtn.disabled = false;
+      return;
+    }
+
+    if (permission !== "granted") {
+      await refreshFileUi();
+      setStatus("File read permission is required.", "error");
+      submitBtn.disabled = false;
+      grantAccessBtn.disabled = false;
+      return;
+    }
+
+    setStatus("Reading file…");
+
+    let file;
+    let source;
+    try {
+      file = await currentHandle.getFile();
+      source = await file.text();
+    } catch (err) {
+      console.error("Read error:", err);
+      if (err && err.name === "NotFoundError") {
+        setStatus("File was moved or deleted — re-select it.", "error");
+      } else if (err && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+        await refreshFileUi();
+        setStatus("File access expired. Click Allow & Submit again.", "error");
+      } else {
+        setStatus("Could not read file. Re-select it and try again.", "error");
+      }
+      submitBtn.disabled = false;
+      grantAccessBtn.disabled = false;
+      return;
+    }
+
+    if (!source || !source.trim()) {
+      setStatus("Selected file is empty.", "error");
+      submitBtn.disabled = false;
+      grantAccessBtn.disabled = false;
+      return;
+    }
+
+    const { language = "auto" } = await chrome.storage.local.get("language");
+    const languageHints = resolveLanguageHints(language, file.name || currentHandle.name || "");
+
+    const pendingSubmission = {
+      contestId: String(currentProblem.contestId),
+      index: String(currentProblem.index).toUpperCase(),
+      source,
+      languageHints,
+      createdAt: Date.now()
+    };
+
+    await chrome.storage.local.set({ pendingSubmission });
+    await chrome.storage.local.remove(PENDING_AUTO_SUBMIT_KEY);
+    pendingAutoSubmit = null;
+
+    await chrome.tabs.update(currentTabId, {
+      url: getSubmitUrl(currentProblem)
+    });
+    window.close();
+  } catch (err) {
+    console.error("Popup submit error:", err);
+    setStatus("Failed to submit. Please try again.", "error");
+    submitBtn.disabled = false;
+    grantAccessBtn.disabled = false;
+  }
 }
 
 selectFileBtn.addEventListener("click", async () => {
@@ -254,21 +429,32 @@ selectFileBtn.addEventListener("click", async () => {
 });
 
 grantAccessBtn.addEventListener("click", async () => {
-  if (!currentHandle) {
+  if (!currentHandle || grantAccessBtn.disabled) {
     return;
   }
 
+  // If opened from the in-page Submit button, one click grants AND continues submission.
+  if (pendingAutoSubmit && currentProblem && currentTabId !== null) {
+    await submitWithCurrentHandle();
+    return;
+  }
+
+  grantAccessBtn.disabled = true;
   try {
-    const permission = await currentHandle.requestPermission({ mode: "read" });
+    const permission = await ensureReadPermission();
     await refreshFileUi();
     if (permission === "granted") {
       setStatus("File access granted. Click the on-page button or Submit.", "success");
+    } else if (permission === "denied") {
+      setStatus("File access was denied. Re-select the file to reset.", "error");
     } else {
-      setStatus("File access was denied.", "error");
+      setStatus("Permission prompt dismissed.", "error");
     }
   } catch (err) {
     console.error("requestPermission error:", err);
     setStatus("Could not grant access. Try re-selecting the file.", "error");
+  } finally {
+    grantAccessBtn.disabled = false;
   }
 });
 
@@ -283,68 +469,7 @@ languageSelect.addEventListener("change", async () => {
 });
 
 submitBtn.addEventListener("click", async () => {
-  if (!currentProblem || !currentTab?.id) {
-    setStatus("Open a Codeforces problem page first.", "error");
-    return;
-  }
-
-  if (!currentHandle) {
-    setStatus("Select a solution file first.", "error");
-    return;
-  }
-
-  submitBtn.disabled = true;
-  setStatus("Reading file…");
-
-  try {
-    let permission = await currentHandle.queryPermission({ mode: "read" });
-    if (permission !== "granted") {
-      permission = await currentHandle.requestPermission({ mode: "read" });
-    }
-    if (permission !== "granted") {
-      await refreshFileUi();
-      setStatus("File read permission is required.", "error");
-      submitBtn.disabled = false;
-      return;
-    }
-
-    let file;
-    let source;
-    try {
-      file = await currentHandle.getFile();
-      source = await file.text();
-    } catch (err) {
-      console.error("Read error:", err);
-      setStatus("Could not read file. It may have been moved or deleted — re-select it.", "error");
-      submitBtn.disabled = false;
-      return;
-    }
-
-    if (!source || !source.trim()) {
-      setStatus("Selected file is empty.", "error");
-      submitBtn.disabled = false;
-      return;
-    }
-
-    const { language = "auto" } = await chrome.storage.local.get("language");
-    const languageHints = resolveLanguageHints(language, file.name || currentHandle.name || "");
-
-    const pendingSubmission = {
-      contestId: String(currentProblem.contestId),
-      index: String(currentProblem.index).toUpperCase(),
-      source,
-      languageHints,
-      createdAt: Date.now()
-    };
-
-    await chrome.storage.local.set({ pendingSubmission });
-    await chrome.tabs.update(currentTab.id, { url: getSubmitUrl(currentProblem) });
-    window.close();
-  } catch (err) {
-    console.error("Popup submit error:", err);
-    setStatus("Failed to submit. Please try again.", "error");
-    submitBtn.disabled = false;
-  }
+  await submitWithCurrentHandle();
 });
 
 void loadInitialState();

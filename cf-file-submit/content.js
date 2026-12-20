@@ -6,13 +6,24 @@
   const MESSAGE_RESET_MS = 3500;
 
   const ERROR_LABELS = {
-    "no-file": "Pick a file in the popup first",
-    permission: "Allow file access in the popup",
+    "no-file": "No file selected — pick one in the popup",
+    "permission-prompt": "Permission expired — click “Allow & Submit” in the popup",
+    "permission-denied": "File access denied — re-select file in the popup",
+    "file-not-found": "File moved or deleted — re-select it in the popup",
+    permission: "Permission expired — click “Allow & Submit” in the popup",
     empty: "File is empty",
-    "read-error": "Re-select file in the popup",
+    "read-error": "Could not read file — re-select it in the popup",
     "invalid-problem": "Could not detect problem",
-    error: "Submit failed — try popup"
+    error: "Submit failed — try extension popup"
   };
+
+  const PERSISTENT_REASONS = new Set([
+    "no-file",
+    "permission-prompt",
+    "permission-denied",
+    "file-not-found",
+    "permission"
+  ]);
 
   function parseProblemUrl(pathname) {
     let match;
@@ -175,7 +186,7 @@
     const { bar, button, dot, statusText } = createSubmitBar(problem);
     let resetTimer = null;
 
-    function showStatus(text, tone) {
+    function showStatus(text, tone, options = {}) {
       if (resetTimer) {
         window.clearTimeout(resetTimer);
         resetTimer = null;
@@ -187,13 +198,20 @@
         statusText.style.color = "#b91c1c";
         bar.style.borderColor = "#fecaca";
         bar.style.backgroundColor = "#fef2f2";
-        resetTimer = window.setTimeout(() => {
-          statusText.textContent = defaultStatus;
-          dot.style.backgroundColor = "#22c55e";
-          statusText.style.color = "#475569";
-          bar.style.borderColor = "#e2e8f0";
-          bar.style.backgroundColor = "#f8fafc";
-        }, MESSAGE_RESET_MS);
+        if (!options.persist) {
+          resetTimer = window.setTimeout(() => {
+            statusText.textContent = defaultStatus;
+            dot.style.backgroundColor = "#22c55e";
+            statusText.style.color = "#475569";
+            bar.style.borderColor = "#e2e8f0";
+            bar.style.backgroundColor = "#f8fafc";
+          }, MESSAGE_RESET_MS);
+        }
+      } else if (tone === "warning") {
+        dot.style.backgroundColor = "#f59e0b";
+        statusText.style.color = "#92400e";
+        bar.style.borderColor = "#fde68a";
+        bar.style.backgroundColor = "#fffbeb";
       } else if (tone === "busy") {
         dot.style.backgroundColor = "#2563eb";
         statusText.style.color = "#1e40af";
@@ -232,13 +250,17 @@
         }
 
         const reason = response?.reason || "error";
-        const message = ERROR_LABELS[reason] || ERROR_LABELS.error;
+        let message = ERROR_LABELS[reason] || ERROR_LABELS.error;
+        if (reason === "permission-prompt" && response?.openedUi === false) {
+          message = "Permission expired — click the extension icon to allow & submit";
+        }
         button.disabled = false;
         button.textContent = "⬆ Submit file";
         button.style.opacity = "1";
         button.style.cursor = "pointer";
         button.style.backgroundColor = "#2563eb";
-        showStatus(message, "error");
+        const tone = reason === "permission-prompt" ? "warning" : "error";
+        showStatus(message, tone, { persist: PERSISTENT_REASONS.has(reason) });
       } catch (err) {
         console.error("CF File Submit error:", err);
         button.disabled = false;

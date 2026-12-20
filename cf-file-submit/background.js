@@ -1,6 +1,8 @@
 const DB_NAME = "cf-file-submit";
 const STORE_NAME = "kv";
 const FILE_HANDLE_KEY = "fileHandle";
+const PENDING_AUTO_SUBMIT_KEY = "pendingAutoSubmit";
+const AUTO_SUBMIT_TTL_MS = 2 * 60 * 1000;
 
 const LANGUAGE_HINTS = {
   cpp23: ["GNU G++23", "G++23"],
@@ -69,47 +71,105 @@ function resolveLanguageHints(storedLanguage, fileName) {
   return LANGUAGE_HINTS[langKey] || LANGUAGE_HINTS.cpp23;
 }
 
-async function safeOpenPopup() {
+function getSubmitUrl(problem) {
+  if (problem.kind === "problemset") {
+    return "https://codeforces.com/problemset/submit";
+  }
+  if (problem.kind === "gym") {
+    return `https://codeforces.com/gym/${problem.contestId}/submit`;
+  }
+  return `https://codeforces.com/contest/${problem.contestId}/submit`;
+}
+
+async function savePendingAutoSubmit(problem, tabId) {
+  const pendingAutoSubmit = {
+    problem: {
+      kind: problem.kind || "contest",
+      contestId: String(problem.contestId),
+      index: String(problem.index).toUpperCase()
+    },
+    submitUrl: getSubmitUrl(problem),
+    tabId: typeof tabId === "number" ? tabId : null,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + AUTO_SUBMIT_TTL_MS
+  };
+  await chrome.storage.local.set({ [PENDING_AUTO_SUBMIT_KEY]: pendingAutoSubmit });
+}
+
+async function openPermissionUi() {
+  // Try the toolbar popup first (cleanest UX when Chrome allows it).
   try {
     if (chrome.action && typeof chrome.action.openPopup === "function") {
       await chrome.action.openPopup();
+      return true;
     }
   } catch (err) {
-    console.warn("Could not open popup automatically:", err?.message || err);
+    console.warn("chrome.action.openPopup failed, falling back to popup window:", err?.message || err);
+  }
+
+  // Fallback: open popup.html in a compact extension popup window so the user
+  // can click "Allow & Submit" once with a real extension-origin user gesture.
+  try {
+    const url = chrome.runtime.getURL("popup.html?continue=1");
+    await chrome.windows.create({
+      url,
+      type: "popup",
+      width: 350,
+      height: 410,
+      focused: true
+    });
+    return true;
+  } catch (err) {
+    console.warn("Could not open permission popup window:", err?.message || err);
+    return false;
   }
 }
 
-async function handleDirectSubmit(problem) {
+async function handleDirectSubmit(problem, sender) {
   if (!problem || !problem.contestId || !problem.index) {
     return { ok: false, reason: "invalid-problem" };
   }
+
+  const tabId = sender?.tab?.id ?? null;
 
   let handle = null;
   try {
     handle = await getStoredFileHandle();
   } catch (err) {
     console.error("Failed to read file handle from IndexedDB:", err);
-    await safeOpenPopup();
-    return { ok: false, reason: "no-file" };
+    await savePendingAutoSubmit(problem, tabId);
+    const openedUi = await openPermissionUi();
+    return { ok: false, reason: "no-file", openedUi };
   }
 
   if (!handle) {
-    await safeOpenPopup();
-    return { ok: false, reason: "no-file" };
+    await savePendingAutoSubmit(problem, tabId);
+    const openedUi = await openPermissionUi();
+    return { ok: false, reason: "no-file", openedUi };
   }
 
+  // Always check queryPermission first; never call requestPermission from the
+  // service worker because it has no window context or user gesture.
   let permission = "prompt";
   try {
     permission = await handle.queryPermission({ mode: "read" });
   } catch (err) {
     console.error("Failed to query file permission:", err);
-    await safeOpenPopup();
-    return { ok: false, reason: "permission" };
+    await savePendingAutoSubmit(problem, tabId);
+    const openedUi = await openPermissionUi();
+    return { ok: false, reason: "permission-prompt", openedUi };
+  }
+
+  if (permission === "denied") {
+    await chrome.storage.local.remove(PENDING_AUTO_SUBMIT_KEY);
+    const openedUi = await openPermissionUi();
+    return { ok: false, reason: "permission-denied", openedUi };
   }
 
   if (permission !== "granted") {
-    await safeOpenPopup();
-    return { ok: false, reason: "permission" };
+    await savePendingAutoSubmit(problem, tabId);
+    const openedUi = await openPermissionUi();
+    return { ok: false, reason: "permission-prompt", openedUi };
   }
 
   let file;
@@ -119,8 +179,18 @@ async function handleDirectSubmit(problem) {
     source = await file.text();
   } catch (err) {
     console.error("Failed to read solution file:", err);
-    await safeOpenPopup();
-    return { ok: false, reason: "read-error" };
+    if (err && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+      await savePendingAutoSubmit(problem, tabId);
+      const openedUi = await openPermissionUi();
+      return { ok: false, reason: "permission-prompt", openedUi };
+    }
+    if (err && err.name === "NotFoundError") {
+      await chrome.storage.local.remove(PENDING_AUTO_SUBMIT_KEY);
+      const openedUi = await openPermissionUi();
+      return { ok: false, reason: "file-not-found", openedUi };
+    }
+    const openedUi = await openPermissionUi();
+    return { ok: false, reason: "read-error", openedUi };
   }
 
   if (!source || !source.trim()) {
@@ -139,11 +209,12 @@ async function handleDirectSubmit(problem) {
   };
 
   await chrome.storage.local.set({ pendingSubmission });
+  await chrome.storage.local.remove(PENDING_AUTO_SUBMIT_KEY);
 
   return { ok: true, fileName: file.name || handle.name || "solution" };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") {
     return false;
   }
@@ -151,7 +222,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "directSubmit") {
     (async () => {
       try {
-        const result = await handleDirectSubmit(message.problem);
+        const result = await handleDirectSubmit(message.problem, sender);
         sendResponse(result);
       } catch (err) {
         console.error("Unexpected error during directSubmit:", err);
@@ -163,8 +234,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "openPopup") {
     (async () => {
-      await safeOpenPopup();
-      sendResponse({ ok: true });
+      const openedUi = await openPermissionUi();
+      sendResponse({ ok: openedUi });
     })();
     return true;
   }
